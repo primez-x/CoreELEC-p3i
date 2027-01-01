@@ -11,6 +11,10 @@ log() {
     logger -t "$TAG" "$*"
 }
 
+uptime_cs() {
+    awk '{printf "%d", $1 * 100}' /proc/uptime
+}
+
 find_uart_hci() {
     for dev in /sys/class/bluetooth/hci*; do
         [ -e "$dev" ] || continue
@@ -32,7 +36,14 @@ find_bt_rfkill() {
             return 0
         fi
     done
-    echo "bluetooth"
+    return 1
+}
+
+rfkill_bt_dev() {
+    action="$1"
+    idx="$(find_bt_rfkill || true)"
+    [ -n "$idx" ] || return 0
+    /usr/sbin/rfkill "$action" "$idx" >/dev/null 2>&1 || true
 }
 
 disconnect_adapter_peers() {
@@ -57,8 +68,9 @@ disconnect_adapter_peers() {
 }
 
 do_pre() {
-    rm -f "$MARKER"
     if ! systemctl is-active --quiet "$SERVICE"; then
+        # Preserve an existing marker left by a failed prior resume so the next
+        # wake can still retry recovery.
         log "pre: $SERVICE not active, skipping"
         exit 0
     fi
@@ -77,34 +89,43 @@ wait_hci_ready() {
     bt_active=0
     systemctl is-active --quiet bluetooth.service && bt_active=1
 
-    i=0
-    hci_seen_at=""
+    start_cs="$(uptime_cs)"
+    deadline_cs=$((start_cs + 1200))
+    hci_seen_cs=""
     power_nudged=0
-    while [ "$i" -lt 50 ]; do
+
+    while :; do
+        now_cs="$(uptime_cs)"
         hci="$(find_uart_hci || true)"
         if [ -n "$hci" ]; then
-            [ -z "$hci_seen_at" ] && hci_seen_at="$i"
+            [ -z "$hci_seen_cs" ] && hci_seen_cs="$now_cs"
             if [ "$bt_active" -eq 0 ]; then
-                log "post: $hci attached after $((i * 200)) ms (bluetooth.service inactive)"
+                log "post: $hci attached after $(((now_cs - start_cs) * 10)) ms (bluetooth.service inactive)"
                 return 0
             fi
-            state="$(busctl --auto-start=no --timeout=2 get-property org.bluez \
-                "/org/bluez/${hci}" org.bluez.Adapter1 Powered 2>/dev/null || true)"
-            if [ "$state" = "b true" ]; then
-                log "post: $hci ready and powered after $((i * 200)) ms"
+            # Use busctl call (Properties.Get/Set) because systemd 255.4
+            # get-property ignores --timeout and --auto-start.
+            state="$(busctl --auto-start=no --timeout=2 call org.bluez \
+                "/org/bluez/${hci}" org.freedesktop.DBus.Properties Get ss \
+                org.bluez.Adapter1 Powered 2>/dev/null || true)"
+            if [ "$state" = "v b true" ]; then
+                now_cs="$(uptime_cs)"
+                log "post: $hci ready and powered after $(((now_cs - start_cs) * 10)) ms"
                 return 0
             fi
-            if [ "$power_nudged" -eq 0 ] && [ $((i - hci_seen_at)) -ge 15 ]; then
+            now_cs="$(uptime_cs)"
+            if [ "$power_nudged" -eq 0 ] && [ $((now_cs - hci_seen_cs)) -ge 300 ]; then
                 log "post: nudging adapter $hci power on"
-                busctl --auto-start=no --timeout=3 set-property org.bluez \
-                    "/org/bluez/${hci}" org.bluez.Adapter1 Powered b true >/dev/null 2>&1 || true
+                busctl --auto-start=no --timeout=3 call org.bluez \
+                    "/org/bluez/${hci}" org.freedesktop.DBus.Properties Set ssv \
+                    org.bluez.Adapter1 Powered b true >/dev/null 2>&1 || true
                 power_nudged=1
             fi
         fi
+        now_cs="$(uptime_cs)"
+        [ "$now_cs" -ge "$deadline_cs" ] && return 1
         sleep 0.2
-        i=$((i + 1))
     done
-    return 1
 }
 
 do_post() {
@@ -114,9 +135,8 @@ do_post() {
     fi
     rm -f "$MARKER"
 
-    rf_target="$(find_bt_rfkill)"
     # Ensure bt-dev rfkill transitions 1->0 so bt_device_on() pulses BT_REG_ON.
-    /usr/sbin/rfkill block "$rf_target" >/dev/null 2>&1 || true
+    rfkill_bt_dev block
     systemctl start "$SERVICE" >/dev/null 2>&1 || true
 
     if wait_hci_ready; then
@@ -126,10 +146,13 @@ do_post() {
     # One retry if hciattach failed to sync or exited.
     log "post: UART hci not ready after first start, retrying $SERVICE"
     systemctl stop "$SERVICE" >/dev/null 2>&1 || true
-    /usr/sbin/rfkill block "$rf_target" >/dev/null 2>&1 || true
+    rfkill_bt_dev block
     systemctl start "$SERVICE" >/dev/null 2>&1 || true
 
     if ! wait_hci_ready; then
+        if ! systemctl is-active --quiet "$SERVICE"; then
+            : > "$MARKER"
+        fi
         log "post: WARNING UART hci not powered after retry"
     fi
 }
@@ -141,8 +164,14 @@ case "$1" in
     post)
         do_post
         ;;
+    rfkill-block)
+        rfkill_bt_dev block
+        ;;
+    rfkill-unblock)
+        rfkill_bt_dev unblock
+        ;;
     *)
-        echo "Usage: $0 {pre|post}" >&2
+        echo "Usage: $0 {pre|post|rfkill-block|rfkill-unblock}" >&2
         exit 2
         ;;
 esac
